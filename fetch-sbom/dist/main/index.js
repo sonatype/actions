@@ -2468,6 +2468,26 @@ function requireUtil$9 () {
 	}
 
 	/**
+	 * @param {Record<string, string | string[]>} headers
+	 * @returns {Buffer[]}
+	 */
+	function toRawHeaders (headers) {
+	  const rawHeaders = [];
+
+	  for (const [name, value] of Object.entries(headers)) {
+	    if (Array.isArray(value)) {
+	      for (const entry of value) {
+	        rawHeaders.push(Buffer.from(name, 'latin1'), Buffer.from(`${entry}`, 'latin1'));
+	      }
+	    } else {
+	      rawHeaders.push(Buffer.from(name, 'latin1'), Buffer.from(`${value}`, 'latin1'));
+	    }
+	  }
+
+	  return rawHeaders
+	}
+
+	/**
 	 * @param {string[]} headers
 	 * @param {Buffer[]} headers
 	 */
@@ -2921,6 +2941,7 @@ function requireUtil$9 () {
 	  removeAllListeners,
 	  errorRequest,
 	  parseRawHeaders,
+	  toRawHeaders,
 	  encodeRawHeaders,
 	  parseHeaders,
 	  parseKeepAliveTimeout,
@@ -3358,7 +3379,7 @@ function requireRequest$1 () {
 
 	    this.method = method;
 
-	    this.typeOfService = typeOfService ?? 0;
+	    this.typeOfService = typeOfService;
 
 	    this.abort = null;
 
@@ -9700,7 +9721,6 @@ function requireBody () {
 	function extractBody (object, keepalive = false) {
 	  // 1. Let stream be null.
 	  let stream = null;
-	  let controller = null;
 
 	  // 2. If object is a ReadableStream object, then set stream to object.
 	  if (webidl.is.ReadableStream(object)) {
@@ -9713,11 +9733,44 @@ function requireBody () {
 	    // 4. Otherwise, set stream to a new ReadableStream object, and set
 	    //    up stream with byte reading support.
 	    stream = new ReadableStream({
-	      pull () {},
-	      start (c) {
-	        controller = c;
+	      start () {},
+	      async pull (controller) {
+	        // 19.1. Run action.
+	        const result = action();
+
+	        const iterator = result?.[Symbol.asyncIterator]?.();
+	        if (iterator == null) {
+	          // 19.2. Whenever one or more bytes are available and stream is not errored,
+	          // enqueue the result of creating a Uint8Array from the available bytes into stream.
+	          if (result?.length && !isErrored(stream)) {
+	            controller.enqueue(typeof result === 'string' ? textEncoder.encode(result) : new Uint8Array(result));
+	          }
+
+	          // 19.3. When running action is done, close stream.
+	          queueMicrotask(() => readableStreamClose(controller));
+	          return
+	        }
+
+	        while (true) {
+	          const { value, done } = await iterator.next();
+
+	          // 19.3. When running action is done, close stream.
+	          if (done) {
+	            queueMicrotask(() => readableStreamClose(controller));
+	            return
+	          }
+
+	          // 19.2. Whenever one or more bytes are available and stream is not errored,
+	          // enqueue the result of creating a Uint8Array from the available bytes into stream.
+	          if (value.length && !isErrored(stream)) {
+	            controller.enqueue(new Uint8Array(value));
+	            return
+	          }
+	        }
 	      },
-	      cancel () {},
+	      cancel (reason) {
+	        return action()[Symbol.asyncIterator]?.().return(reason)
+	      },
 	      type: 'bytes'
 	    });
 	  }
@@ -9816,7 +9869,7 @@ function requireBody () {
 	    // Set source to object.
 	    source = object;
 
-	    action = async function * () {
+	    const parts = (async function * () {
 	      for (const part of blobParts) {
 	        if (part.stream) {
 	          yield * part.stream();
@@ -9824,7 +9877,8 @@ function requireBody () {
 	          yield part;
 	        }
 	      }
-	    };
+	    })();
+	    action = () => parts;
 
 	    // Set type to `multipart/form-data; boundary=`,
 	    // followed by the multipart/form-data boundary string generated
@@ -9861,45 +9915,21 @@ function requireBody () {
 	      webidl.is.ReadableStream(object) ? object : ReadableStreamFrom(object);
 	  }
 
-	  // 11. If source is a byte sequence, then set action to a
+	  // 18. If source is a byte sequence, then set action to a
 	  // step that returns source and length to source’s length.
 	  if (typeof source === 'string' || isUint8Array(source)) {
-	    action = () => {
-	      length = typeof source === 'string' ? Buffer.byteLength(source) : source.length;
-	      return source
-	    };
+	    action = () => source;
+	    length = typeof source === 'string' ? Buffer.byteLength(source) : source.length;
 	  }
 
-	  // 12. If action is non-null, then run these steps in parallel:
-	  if (action != null) {
-(async () => {
-	      // 1. Run action.
-	      const result = action();
+	  // 19. If action is non-null, then run these steps in parallel:
+	  // Note: this is done in the pull method of the stream created above
 
-	      // 2. Whenever one or more bytes are available and stream is not errored,
-	      //    enqueue the result of creating a Uint8Array from the available bytes into stream.
-	      const iterator = result?.[Symbol.asyncIterator]?.();
-	      if (iterator) {
-	        for await (const bytes of iterator) {
-	          if (isErrored(stream)) break
-	          if (bytes.length) {
-	            controller.enqueue(new Uint8Array(bytes));
-	          }
-	        }
-	      } else if (result?.length && !isErrored(stream)) {
-	        controller.enqueue(typeof result === 'string' ? textEncoder.encode(result) : new Uint8Array(result));
-	      }
-
-	      // 3. When running action is done, close stream.
-	      queueMicrotask(() => readableStreamClose(controller));
-	    })();
-	  }
-
-	  // 13. Let body be a body whose stream is stream, source is source,
+	  // 20. Let body be a body whose stream is stream, source is source,
 	  // and length is length.
 	  const body = { stream, source, length };
 
-	  // 14. Return (body, type).
+	  // 21. Return (body, type).
 	  return [body, type]
 	}
 
@@ -10233,6 +10263,7 @@ function requireClientH1 () {
 	const kIdleSocketValidation = Symbol('kIdleSocketValidation');
 	const kIdleSocketValidationTimeout = Symbol('kIdleSocketValidationTimeout');
 	const kSocketUsed = Symbol('kSocketUsed');
+	const kTypeOfService = Symbol('kTypeOfService');
 
 	let extractBody;
 
@@ -11281,6 +11312,32 @@ function requireClientH1 () {
 	  return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && method !== 'TRACE' && method !== 'CONNECT'
 	}
 
+	function setTypeOfService (socket, request) {
+	  if (typeof socket.setTypeOfService !== 'function') {
+	    return
+	  }
+
+	  const typeOfService = request.typeOfService;
+
+	  if (typeOfService === undefined) {
+	    return
+	  }
+
+	  const currentTypeOfService = socket[kTypeOfService];
+
+	  if (currentTypeOfService === typeOfService) {
+	    return
+	  }
+
+	  try {
+	    socket.setTypeOfService(typeOfService);
+	    socket[kTypeOfService] = typeOfService;
+	  } catch {
+	    // QoS marking is best-effort. setTypeOfService() can throw synchronously on
+	    // some platforms depending on socket state, but that must not abort the request.
+	  }
+	}
+
 	/**
 	 * @param {import('./client.js')} client
 	 * @param {import('../core/request.js')} request
@@ -11420,9 +11477,7 @@ function requireClientH1 () {
 	    socket[kBlocking] = true;
 	  }
 
-	  if (socket.setTypeOfService) {
-	    socket.setTypeOfService(request.typeOfService);
-	  }
+	  setTypeOfService(socket, request);
 
 	  let header = `${method} ${path} HTTP/1.1\r\n`;
 
@@ -21120,7 +21175,12 @@ function requireRedirectHandler () {
 	    this.maxRedirections = maxRedirections;
 	    this.handler = handler;
 	    this.history = [];
-	    // Retain cache-control from suppressed redirect hops for an outer cache.
+	    // Per-hop metadata for each intermediate (suppressed) redirect hop: the
+	    // hop's status code and response headers. An outer cache uses it to honor a
+	    // hop's storage policy (e.g. `no-store`, `no-cache`, `Vary: *`) that would
+	    // otherwise be lost because the hop's response is not forwarded. It travels
+	    // as a non-enumerable property of the history array so it reaches the cache
+	    // without becoming part of the public request/response context.
 	    Object.defineProperty(this.history, kRedirectCacheControl, {
 	      value: [],
 	      enumerable: false
@@ -21208,7 +21268,14 @@ function requireRedirectHandler () {
 	      return
 	    }
 
-	    this.history[kRedirectCacheControl].push(headers['cache-control']);
+	    // This hop's response is suppressed (only its Location is used). Record its
+	    // status and headers so an outer cache can honor a restrictive policy that
+	    // would otherwise be lost when the final response is stored.
+	    this.history[kRedirectCacheControl].push({
+	      statusCode,
+	      headers: { ...headers },
+	      receivedAt: Date.now()
+	    });
 
 	    const { origin, pathname, search } = util.parseURL(new URL(this.location, this.opts.origin && new URL(this.opts.path, this.opts.origin)));
 	    const path = search ? `${pathname}${search}` : pathname;
@@ -21278,9 +21345,25 @@ function requireRedirectHandler () {
 	function cleanRequestHeaders (headers, removeContent, unknownOrigin) {
 	  const ret = [];
 	  if (Array.isArray(headers)) {
-	    for (let i = 0; i < headers.length; i += 2) {
-	      if (!shouldRemoveHeader(headers[i], removeContent, unknownOrigin)) {
-	        ret.push(headers[i], headers[i + 1]);
+	    // Headers may be either a flat alternating [name, value, name, value, ...]
+	    // list or an iterable of [name, value] pairs. A plain JavaScript array of
+	    // tuples (e.g. `Object.entries(headers)`) satisfies the iterable-of-pairs
+	    // public type, so we must distinguish the two representations before
+	    // iterating. Treating every Array as a flat list misreads each tuple as a
+	    // header name/value pair and defeats the cross-origin credential stripping.
+	    if (headers.length > 0 && Array.isArray(headers[0])) {
+	      // Array of [name, value] pairs.
+	      for (const [key, value] of headers) {
+	        if (!shouldRemoveHeader(key, removeContent, unknownOrigin)) {
+	          ret.push(key, value);
+	        }
+	      }
+	    } else {
+	      // Flat alternating [name, value, name, value, ...] list.
+	      for (let i = 0; i < headers.length; i += 2) {
+	        if (!shouldRemoveHeader(headers[i], removeContent, unknownOrigin)) {
+	          ret.push(headers[i], headers[i + 1]);
+	        }
 	      }
 	    }
 	  } else if (headers && typeof headers === 'object') {
@@ -22345,15 +22428,48 @@ function requireCache$2 () {
 	    headers = {};
 
 	    if (hasSafeIterator(opts.headers)) {
-	      for (const x of opts.headers) {
-	        if (!Array.isArray(x)) {
-	          throw new Error('opts.headers is not a valid header map')
+	      if (Array.isArray(opts.headers)) {
+	        // Array format: either flat alternating [key, value, ...] or an array
+	        // of [key, value] pairs.
+	        if (Array.isArray(opts.headers[0])) {
+	          for (const x of opts.headers) {
+	            if (!Array.isArray(x)) {
+	              throw new Error('opts.headers is not a valid header map')
+	            }
+	            const [key, val] = x;
+	            if (typeof key !== 'string' || typeof val !== 'string') {
+	              throw new Error('opts.headers is not a valid header map')
+	            }
+	            appendHeader(headers, key, val);
+	          }
+	        } else {
+	          if (opts.headers.length % 2 !== 0) {
+	            throw new Error('opts.headers is not a valid header map')
+	          }
+	          for (let i = 0; i < opts.headers.length; i += 2) {
+	            const key = opts.headers[i];
+	            const val = opts.headers[i + 1];
+	            if (typeof key !== 'string' || (typeof val !== 'string' && !Array.isArray(val))) {
+	              throw new Error('opts.headers is not a valid header map')
+	            }
+	            if (typeof val === 'string') {
+	              appendHeader(headers, key, val);
+	            } else {
+	              appendHeader(headers, key, val.map(item => typeof item === 'string' ? item : item.toString('latin1')));
+	            }
+	          }
 	        }
-	        const [key, val] = x;
-	        if (typeof key !== 'string' || typeof val !== 'string') {
-	          throw new Error('opts.headers is not a valid header map')
+	      } else {
+	        for (const x of opts.headers) {
+	          if (!Array.isArray(x)) {
+	            throw new Error('opts.headers is not a valid header map')
+	          }
+	          const [key, val] = x;
+	          if (typeof key !== 'string' || typeof val !== 'string') {
+	            throw new Error('opts.headers is not a valid header map')
+	          }
+	          appendHeader(headers, key, val);
 	        }
-	        appendHeader(headers, key, val);
 	      }
 	    } else {
 	      for (const key of Object.keys(opts.headers)) {
@@ -23525,6 +23641,17 @@ function requireCacheHandler () {
 	  isInvalidOrWildcardVaryHeader,
 	  isEtagUsable
 	} = requireCache$2();
+
+	/**
+	 * A suppressed redirect hop recorded by the redirect handler. Carried on
+	 * {@link kRedirectCacheControl} and inspected by the cache handler before the
+	 * final response is stored under the original request key.
+	 *
+	 * @typedef {object} RedirectHop
+	 * @property {number} statusCode The hop's response status code (e.g. 302).
+	 * @property {import('../../types/header.d.ts').IncomingHttpHeaders} headers The hop's response headers.
+	 * @property {number} receivedAt The time the hop's response headers were received.
+	 */
 	const { parseHttpDate } = requireDate();
 
 	function noop () {}
@@ -23558,6 +23685,10 @@ function requireCacheHandler () {
 
 	const MAX_RESPONSE_AGE = 2147483647000;
 
+	// Retention for revalidation-only entries (zero freshness lifetime but a
+	// validator present); each successful revalidation re-stores the entry.
+	const REVALIDATION_ONLY_RETENTION = 86400000; // 24 hours
+
 	function trimOWS (value) {
 	  return value.replace(/^[\t ]+|[\t ]+$/g, '')
 	}
@@ -23570,6 +23701,16 @@ function requireCacheHandler () {
 	  }
 
 	  return false
+	}
+
+	function appendVaryValues (target, varyValue) {
+	  if (Array.isArray(varyValue)) {
+	    for (let i = 0; i < varyValue.length; i++) {
+	      target.push(varyValue[i]);
+	    }
+	  } else if (varyValue != null) {
+	    target.push(varyValue);
+	  }
 	}
 
 	function appendConnectionHeaderTokens (headersToRemove, connectionHeader) {
@@ -23645,6 +23786,25 @@ function requireCacheHandler () {
 	}
 
 	/**
+	 * Whether the original request carried a credential that is not reflected in
+	 * the cache key. The memory/sqlite stores key an entry on origin, method, path
+	 * and `vary` only, so a credentialed request that is redirected to a resource
+	 * that varies per principal must not be stored under the original (alias) key:
+	 * a later caller would be served the first principal's body. The set mirrors the
+	 * request credentials the redirect handler strips across origins (`authorization`,
+	 * `cookie`, `proxy-authorization`).
+	 *
+	 * @param {import('../../types/header.d.ts').IncomingHttpHeaders | undefined} headers
+	 * @returns {boolean}
+	 */
+	function requestCarriesCredentials (headers) {
+	  return headers != null && (
+	    Object.hasOwn(headers, 'authorization') ||
+	    Object.hasOwn(headers, 'cookie') ||
+	    Object.hasOwn(headers, 'proxy-authorization')
+	  )
+	}
+	/**
 	 * @typedef {import('../../types/dispatcher.d.ts').default.DispatchHandler} DispatchHandler
 	 *
 	 * @implements {DispatchHandler}
@@ -23683,10 +23843,18 @@ function requireCacheHandler () {
 	  /**
 	   * The URLs visited while following redirects, shared by reference from the
 	   * redirect handler through the request context. Carries the suppressed hops'
-	   * cache-control under {@link kRedirectCacheControl}.
+	   * status/headers under {@link kRedirectCacheControl}.
 	   * @type {URL[] | undefined}
 	   */
 	  #history
+
+	  #replaying304 = false
+	  #suppress304End = false
+
+	  /**
+	   * @type {{ controller: import('../../types/dispatcher.d.ts').default.DispatchController, trailers: import('../../types/header.d.ts').IncomingHttpHeaders } | undefined}
+	   */
+	  #pending304End
 
 	  /**
 	   * @param {import('../../types/cache-interceptor.d.ts').default.CacheHandlerOptions} opts
@@ -23704,6 +23872,9 @@ function requireCacheHandler () {
 	  onRequestStart (controller, context) {
 	    this.#writeStream?.destroy();
 	    this.#writeStream = undefined;
+	    this.#replaying304 = false;
+	    this.#suppress304End = false;
+	    this.#pending304End = undefined;
 	    // The redirect handler mutates this shared history as redirects are
 	    // followed, allowing the cache to identify the response's actual origin.
 	    this.#history = context?.history;
@@ -23746,27 +23917,60 @@ function requireCacheHandler () {
 	      return downstreamOnHeaders()
 	    }
 
-	    // Never store a response produced by a different origin under the original
-	    // request's cache key.
-	    if (this.#history && this.#history.length > 0) {
-	      const finalUrl = this.#history[this.#history.length - 1];
-	      if (!sameOrigin(finalUrl.origin, this.#cacheKey.origin)) {
-	        return downstreamOnHeaders()
-	      }
+	    // A credential-bearing request that was redirected must not have the final
+	    // hop's response stored under the original request's key. The cache key
+	    // does not include the credential, and the redirect target may vary per
+	    // principal (e.g. `/me` -> `/profile/{user}`), so replaying the body under
+	    // the alias key would leak one principal's data to another — or to an
+	    // unauthenticated caller — from a shared cache. The final hop's permissive
+	    // cache-control (e.g. `public`) does not authorize this: the credential was
+	    // presented to the original hop, not the resource that actually produced
+	    // the body. Fail closed. A history with more than one entry means at least
+	    // one redirect was actually followed (a single non-redirected hop records
+	    // exactly one entry), so a plain revalidation is not mistaken for a redirect.
+	    if (
+	      this.#history && this.#history.length > 1 &&
+	      requestCarriesCredentials(this.#cacheKey.headers)
+	    ) {
+	      return downstreamOnHeaders()
 	    }
 
-	    // Preserve restrictive cache policy from suppressed redirect responses.
-	    const redirectCacheControl = this.#history?.[kRedirectCacheControl];
-	    if (redirectCacheControl) {
-	      for (const hopCacheControl of redirectCacheControl) {
-	        const hopDirectives = hopCacheControl ? parseCacheControlHeader(hopCacheControl) : {};
-	        if (
-	          hopDirectives['no-store'] === true ||
-	          (this.#cacheType === 'shared' && hopDirectives.private === true)
-	        ) {
+	    // A cross-origin redirect can change the origin that actually produced the
+	    // final response. Keying that response on the original (trusted) origin
+	    // would let a redirect target control an entry for a URL the application
+	    // trusts. Every hop in the redirect chain must stay on the cache key's
+	    // origin. An intermediate cross-origin hop can bounce back to the trusted
+	    // origin (or to any cacheable asset there) even when the final response
+	    // comes from the trusted origin, so checking only the final URL is not
+	    // enough.
+	    if (this.#history && this.#history.length > 0) {
+	      for (const hopUrl of this.#history) {
+	        if (!sameOrigin(hopUrl.origin, this.#cacheKey.origin)) {
 	          return downstreamOnHeaders()
 	        }
 	      }
+	    }
+
+	    // A redirect hop that is not forwarded can still carry a storage policy
+	    // (for example `no-store`, `private` for a shared cache, `no-cache`,
+	    // `must-revalidate`, zero freshness, or `Vary: *`) that the final response
+	    // body does not inherit. Honor it, otherwise a redirect that must not be
+	    // stored (or that selects a private/authenticated target) could be
+	    // laundered into a cacheable final response under the original key.
+	    const now = Date.now();
+	    const redirectHopInfo = this.#history?.[kRedirectCacheControl];
+	    const redirectPolicy = redirectHopInfo?.length > 0
+	      ? getRedirectPolicy(
+	        this.#cacheType,
+	        this.#cacheKey.method,
+	        redirectHopInfo,
+	        this.#cacheKey.headers,
+	        this.#cacheByDefault,
+	        now
+	      )
+	      : undefined;
+	    if (redirectHopInfo?.length > 0 && redirectPolicy === undefined) {
+	      return downstreamOnHeaders()
 	    }
 
 	    const cacheControlHeader = resHeaders['cache-control'];
@@ -23801,7 +24005,6 @@ function requireCacheHandler () {
 	      return downstreamOnHeaders()
 	    }
 
-	    const now = Date.now();
 	    const resAge = Object.hasOwn(resHeaders, 'age') ? getAge(resHeaders.age) : undefined;
 	    if (resAge !== undefined && resAge >= MAX_RESPONSE_AGE) {
 	      // Response considered stale
@@ -23818,10 +24021,18 @@ function requireCacheHandler () {
 	    const apparentAge = resDate ? Math.max(0, now - resDate.getTime()) : 0;
 	    const currentAge = Math.max(apparentAge, resAge ?? 0);
 
+	    const hasValidator =
+	      (typeof resHeaders.etag === 'string' && isEtagUsable(resHeaders.etag)) ||
+	      typeof resHeaders['last-modified'] === 'string';
+
 	    const staleAt =
-	      determineStaleAt(this.#cacheType, now, resAge, resHeaders, resDate, cacheControlDirectives) ??
+	      determineStaleAt(this.#cacheType, now, resAge, resHeaders, resDate, cacheControlDirectives, hasValidator) ??
 	      this.#cacheByDefault;
-	    if (staleAt === undefined || currentAge >= staleAt) {
+	    // Zero freshness lifetime but a validator: stale from the start, yet still
+	    // storable since each reuse is preceded by a revalidation request.
+	    // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.4
+	    const revalidationOnly = staleAt === 0 && hasValidator;
+	    if (staleAt === undefined || (currentAge >= staleAt && !revalidationOnly)) {
 	      if (cacheControlHeader || staleAt !== undefined) {
 	        deleteCachedValueIfNotModified(statusCode, this.#store, this.#cacheKey);
 	      }
@@ -23830,24 +24041,65 @@ function requireCacheHandler () {
 	    }
 
 	    const baseTime = now - currentAge;
-	    const absoluteStaleAt = staleAt + baseTime;
-	    if (now >= absoluteStaleAt) {
+	    let absoluteStaleAt = staleAt + baseTime;
+	    if (redirectPolicy !== undefined) {
+	      absoluteStaleAt = Math.min(absoluteStaleAt, redirectPolicy.staleAt);
+	    }
+	    if (now >= absoluteStaleAt && !revalidationOnly) {
 	      // Response is already stale
 	      deleteCachedValueIfNotModified(statusCode, this.#store, this.#cacheKey);
 	      return downstreamOnHeaders()
 	    }
 
+	    // Union the `Vary` of every suppressed redirect hop with the final
+	    // response's `Vary`. A 3xx hop that negotiates its target on `Authorization`
+	    // / `Cookie` (or any other header) must make the stored entry vary on those
+	    // headers too, or an authenticated user's private response would be served
+	    // to unrelated callers.
 	    let varyDirectives;
-	    if (this.#cacheKey.headers && resHeaders.vary) {
-	      varyDirectives = parseVaryHeader(resHeaders.vary, this.#cacheKey.headers);
-	      if (!varyDirectives) {
-	        // Parse error
-	        return downstreamOnHeaders()
+	    const combinedVary = [];
+	    if (redirectHopInfo) {
+	      for (const hop of redirectHopInfo) {
+	        appendVaryValues(combinedVary, hop?.headers?.vary);
+	      }
+	    }
+	    appendVaryValues(combinedVary, resHeaders.vary);
+	    if (combinedVary.length > 0) {
+	      for (const varyHeader of combinedVary) {
+	        if (hasVaryStar(varyHeader)) {
+	          // `Vary: *` means the response can never be reused (RFC 9111 §4.1)
+	          return downstreamOnHeaders()
+	        }
+	      }
+	      if (this.#cacheKey.headers) {
+	        varyDirectives = parseVaryHeader(combinedVary, this.#cacheKey.headers);
+	        if (!varyDirectives) {
+	          // Parse error
+	          return downstreamOnHeaders()
+	        }
+	      }
+	    }
+
+	    // When the entry was folded from a redirect chain, the final response's
+	    // stale-serving directives (RFC 5861) must not outlive the hops' freshness.
+	    // A hop that grants no `stale-while-revalidate` / `stale-if-error` caps
+	    // stale serving at its freshness, so the final response cannot launder a
+	    // stale-serving window past the hop-bounded `staleAt`. Drop those directives
+	    // (and keep the `proxy-revalidate` the hop policy may require) so the entry
+	    // revalidates at `staleAt` instead of being served stale for the final
+	    // response's window.
+	    let effectiveCacheControlDirectives = cacheControlDirectives;
+	    if (redirectPolicy !== undefined) {
+	      effectiveCacheControlDirectives = { ...cacheControlDirectives };
+	      delete effectiveCacheControlDirectives['stale-while-revalidate'];
+	      delete effectiveCacheControlDirectives['stale-if-error'];
+	      if (redirectPolicy.requiresRevalidation === true) {
+	        effectiveCacheControlDirectives['proxy-revalidate'] = true;
 	      }
 	    }
 
 	    const cachedAt = baseTime;
-	    const deleteAt = determineDeleteAt(baseTime, now, cacheControlDirectives, absoluteStaleAt);
+	    const deleteAt = determineDeleteAt(baseTime, now, effectiveCacheControlDirectives, absoluteStaleAt);
 	    const strippedHeaders = stripNecessaryHeaders(resHeaders, cacheControlDirectives);
 
 	    /**
@@ -23858,7 +24110,7 @@ function requireCacheHandler () {
 	      statusMessage,
 	      headers: strippedHeaders,
 	      vary: varyDirectives,
-	      cacheControlDirectives,
+	      cacheControlDirectives: effectiveCacheControlDirectives,
 	      cachedAt,
 	      staleAt: absoluteStaleAt,
 	      deleteAt
@@ -23867,10 +24119,51 @@ function requireCacheHandler () {
 	    // Not modified, re-use the cached value
 	    // https://www.rfc-editor.org/rfc/rfc9111.html#name-handling-304-not-modified
 	    if (statusCode === 304) {
+	      this.#replaying304 = true;
+	      let done = false;
+	      const finish304 = () => {
+	        if (done) {
+	          return
+	        }
+	        done = true;
+	        this.#replaying304 = false;
+	        if (this.#pending304End) {
+	          const { controller, trailers } = this.#pending304End;
+	          this.#pending304End = undefined;
+	          this.#writeStream?.end();
+	          this.#handler.onResponseEnd?.(controller, trailers);
+	        }
+	      };
+
+	      // The cached body below is replayed to the downstream handler from later
+	      // stream ticks (or an iterator loop), outside the dispatcher's own error
+	      // handling, so a throwing downstream handler must be converged to a
+	      // per-request error instead of escaping as an uncaught exception.
+	      const failReplay = (err) => {
+	        if (done) {
+	          return
+	        }
+	        done = true;
+	        this.#replaying304 = false;
+	        this.#suppress304End = true;
+	        this.#pending304End = undefined;
+	        this.#writeStream?.destroy();
+	        // The v7 handler API has no downstream block/release controller. Keep
+	        // the origin response lifecycle independent, suppress its completion,
+	        // and report the replay failure directly downstream.
+	        try {
+	          this.#handler.onResponseError?.(controller, err);
+	        } catch {
+	          // Never let a missing legacy error callback escape this async replay.
+	        }
+	      };
+
 	      const handle304 = (cachedValue) => {
 	        if (!cachedValue) {
 	          // Do not create a new cache entry, as a 304 won't have a body - so cannot be cached.
-	          return downstreamOnHeaders()
+	          downstreamOnHeaders();
+	          finish304();
+	          return
 	        }
 
 	        // Re-use the cached value: statuscode, statusmessage, headers and body
@@ -23885,6 +24178,7 @@ function requireCacheHandler () {
 	        this.#writeStream = this.#store.createWriteStream(this.#cacheKey, value);
 
 	        if (!this.#writeStream || !cachedValue?.body) {
+	          finish304();
 	          return
 	        }
 
@@ -23892,13 +24186,21 @@ function requireCacheHandler () {
 	          const bodyIterator = cachedValue.body.values();
 
 	          const streamCachedBody = () => {
-	            for (const chunk of bodyIterator) {
-	              const full = this.#writeStream.write(chunk) === false;
-	              this.#handler.onResponseData?.(controller, chunk);
-	              // when stream is full stop writing until we get a 'drain' event
-	              if (full) {
-	                break
+	            if (done) {
+	              return
+	            }
+	            try {
+	              for (const chunk of bodyIterator) {
+	                const full = this.#writeStream?.write(chunk) === false;
+	                this.#handler.onResponseData?.(controller, chunk);
+	                // when stream is full stop writing until we get a 'drain' event
+	                if (full) {
+	                  return
+	                }
 	              }
+	              finish304();
+	            } catch (err) {
+	              failReplay(err);
 	            }
 	          };
 
@@ -23906,6 +24208,8 @@ function requireCacheHandler () {
 	            .on('error', function () {
 	              handler.#writeStream = undefined;
 	              handler.#store.delete(handler.#cacheKey);
+	              // Keep replaying downstream without the store.
+	              streamCachedBody();
 	            })
 	            .on('drain', () => {
 	              streamCachedBody();
@@ -23913,6 +24217,8 @@ function requireCacheHandler () {
 	            .on('close', function () {
 	              if (handler.#writeStream === this) {
 	                handler.#writeStream = undefined;
+	                // Keep replaying downstream without the store.
+	                streamCachedBody();
 	              }
 	            });
 
@@ -23921,15 +24227,22 @@ function requireCacheHandler () {
 	          // Readable stream body (e.g. from async/remote cache stores)
 	          cachedValue.body
 	            .on('data', (chunk) => {
-	              this.#writeStream.write(chunk);
-	              this.#handler.onResponseData?.(controller, chunk);
+	              try {
+	                this.#writeStream?.write(chunk);
+	                this.#handler.onResponseData?.(controller, chunk);
+	              } catch (err) {
+	                cachedValue.body.destroy();
+	                failReplay(err);
+	              }
 	            })
 	            .on('end', () => {
-	              this.#writeStream.end();
+	              this.#writeStream?.end();
+	              finish304();
 	            })
 	            .on('error', () => {
 	              this.#writeStream = undefined;
 	              this.#store.delete(this.#cacheKey);
+	              finish304();
 	            });
 
 	          this.#writeStream
@@ -23942,6 +24255,8 @@ function requireCacheHandler () {
 	                handler.#writeStream = undefined;
 	              }
 	            });
+	        } else {
+	          finish304();
 	        }
 	      };
 
@@ -23950,7 +24265,9 @@ function requireCacheHandler () {
 	       */
 	      const result = this.#store.get(this.#cacheKey);
 	      if (result && typeof result.then === 'function') {
-	        result.then(handle304);
+	        result.then(handle304, () => handle304(undefined)).catch((err) => {
+	          failReplay(err);
+	        });
 	      } else {
 	        handle304(result);
 	      }
@@ -23997,11 +24314,21 @@ function requireCacheHandler () {
 	  }
 
 	  onResponseEnd (controller, trailers) {
+	    if (this.#suppress304End) {
+	      this.#suppress304End = false;
+	      return
+	    }
+	    if (this.#replaying304) {
+	      this.#pending304End = { controller, trailers };
+	      return
+	    }
 	    this.#writeStream?.end();
 	    this.#handler.onResponseEnd?.(controller, trailers);
 	  }
 
 	  onResponseError (controller, err) {
+	    this.#replaying304 = false;
+	    this.#pending304End = undefined;
 	    this.#writeStream?.destroy(err);
 	    this.#writeStream = undefined;
 	    this.#handler.onResponseError?.(controller, err);
@@ -24120,6 +24447,139 @@ function requireCacheHandler () {
 	}
 
 	/**
+	 * Determine the absolute freshness deadline imposed by all suppressed redirect
+	 * hops. Returning `undefined` means at least one hop cannot safely be folded
+	 * into the final response under the original request key.
+	 *
+	 * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
+	 * @param {string} method
+	 * @param {RedirectHop[]} redirectHops
+	 * @param {import('../../types/header.d.ts').IncomingHttpHeaders} reqHeaders
+	 * @param {number | undefined} cacheByDefault
+	 * @param {number} now
+	 * @returns {{ staleAt: number, requiresRevalidation: boolean } | undefined}
+	 */
+	function getRedirectPolicy (cacheType, method, redirectHops, reqHeaders, cacheByDefault, now) {
+	  let staleAt = Infinity;
+	  let requiresRevalidation = false;
+
+	  for (const hop of redirectHops) {
+	    const hopPolicy = getRedirectHopPolicy(cacheType, method, hop, reqHeaders, cacheByDefault);
+	    if (hopPolicy === undefined || hopPolicy.staleAt <= now) {
+	      return undefined
+	    }
+
+	    staleAt = Math.min(staleAt, hopPolicy.staleAt);
+	    requiresRevalidation ||= hopPolicy.requiresRevalidation;
+	  }
+
+	  return { staleAt, requiresRevalidation }
+	}
+
+	/**
+	 * Calculate one redirect hop's absolute freshness deadline using the same age,
+	 * date, expiration, invalid-directive, and heuristic rules as a final response.
+	 *
+	 * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
+	 * @param {string} method
+	 * @param {RedirectHop} hop
+	 * @param {import('../../types/header.d.ts').IncomingHttpHeaders} reqHeaders
+	 * @param {number | undefined} cacheByDefault
+	 * @returns {{ staleAt: number, requiresRevalidation: boolean } | undefined}
+	 */
+	function getRedirectHopPolicy (cacheType, method, hop, reqHeaders, cacheByDefault) {
+	  if (!Number.isInteger(hop?.statusCode) || !Number.isFinite(hop?.receivedAt)) {
+	    return undefined
+	  }
+
+	  const hopHeaders = hop.headers ?? {};
+	  const cacheControlHeader = hopHeaders['cache-control'];
+	  const hopCacheControl = cacheControlHeader
+	    ? parseCacheControlHeader(cacheControlHeader)
+	    : {};
+
+	  // https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1-5
+	  if (hopHeaders.vary && hasVaryStar(hopHeaders.vary)) {
+	    return undefined
+	  }
+
+	  if (hopCacheControl['no-store'] === true) {
+	    return undefined
+	  }
+
+	  // A qualified `private` directive still marks the named fields as private.
+	  // Folding a redirect that says `private="location"` would preserve the
+	  // private target choice in the final body even though a shared cache is not
+	  // allowed to store that Location field.
+	  if (cacheType === 'shared' && Object.hasOwn(hopCacheControl, 'private')) {
+	    return undefined
+	  }
+
+	  // These directives require the hop to be revalidated before reuse. Since the
+	  // cache stores only the final response, it cannot independently validate the
+	  // suppressed redirect response.
+	  if (
+	    Object.hasOwn(hopCacheControl, 'no-cache') ||
+	    hopCacheControl['must-revalidate'] === true ||
+	    (cacheType === 'shared' && hopCacheControl['proxy-revalidate'] === true)
+	  ) {
+	    return undefined
+	  }
+
+	  const heuristicallyCacheable =
+	    hopHeaders['last-modified'] &&
+	    arrayIncludes(HEURISTICALLY_CACHEABLE_STATUS_CODES, hop.statusCode);
+	  if (
+	    !cacheControlHeader &&
+	    !hopHeaders.expires &&
+	    !heuristicallyCacheable &&
+	    !cacheByDefault
+	  ) {
+	    return undefined
+	  }
+
+	  if (!canCacheResponse(cacheType, method, hop.statusCode, hopHeaders, hopCacheControl, reqHeaders)) {
+	    return undefined
+	  }
+
+	  const age = Object.hasOwn(hopHeaders, 'age') ? getAge(hopHeaders.age) : undefined;
+	  if (age !== undefined && age >= MAX_RESPONSE_AGE) {
+	    return undefined
+	  }
+
+	  const responseDate = Object.hasOwn(hopHeaders, 'date') ? getDate(hopHeaders.date) : undefined;
+	  if (responseDate === null) {
+	    return undefined
+	  }
+
+	  const apparentAge = responseDate ? Math.max(0, hop.receivedAt - responseDate.getTime()) : 0;
+	  const currentAge = Math.max(apparentAge, age ?? 0);
+	  const hasValidator =
+	    (typeof hopHeaders.etag === 'string' && isEtagUsable(hopHeaders.etag)) ||
+	    typeof hopHeaders['last-modified'] === 'string';
+	  const freshnessLifetime =
+	    determineStaleAt(
+	      cacheType,
+	      hop.receivedAt,
+	      age,
+	      hopHeaders,
+	      responseDate,
+	      hopCacheControl,
+	      hasValidator
+	    ) ?? cacheByDefault;
+
+	  if (freshnessLifetime === undefined) {
+	    return undefined
+	  }
+
+	  return {
+	    staleAt: hop.receivedAt - currentAge + freshnessLifetime,
+	    // RFC 9111 §5.2.2.10: s-maxage implies proxy-revalidate for shared caches.
+	    requiresRevalidation: cacheType === 'shared' && Object.hasOwn(hopCacheControl, 's-maxage')
+	  }
+	}
+
+	/**
 	 * @param {string | string[]} dateHeader
 	 * @returns {Date | null | undefined}
 	 */
@@ -24173,10 +24633,12 @@ function requireCacheHandler () {
 	 * @param {import('../../types/header.d.ts').IncomingHttpHeaders} resHeaders
 	 * @param {Date | undefined} responseDate
 	 * @param {import('../../types/cache-interceptor.d.ts').default.CacheControlDirectives} cacheControlDirectives
+	 * @param {boolean} hasValidator whether the response has a validator (etag or
+	 * last-modified) that revalidation requests can be made with
 	 *
 	 * @returns {number | undefined} time that the value is stale at in seconds or undefined if it shouldn't be cached
 	 */
-	function determineStaleAt (cacheType, now, age, resHeaders, responseDate, cacheControlDirectives) {
+	function determineStaleAt (cacheType, now, age, resHeaders, responseDate, cacheControlDirectives, hasValidator) {
 	  if (cacheType === 'shared') {
 	    // Prioritize s-maxage since we're a shared cache
 	    //  s-maxage > max-age > Expire
@@ -24250,6 +24712,12 @@ function requireCacheHandler () {
 	    return 31536000000
 	  }
 
+	  if (cacheControlDirectives['no-cache'] === true && hasValidator) {
+	    // No freshness source, but a validator lets us revalidate before reuse.
+	    // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.4
+	    return 0
+	  }
+
 	  return undefined
 	}
 
@@ -24286,6 +24754,11 @@ function requireCacheHandler () {
 	  // revalidated.
 	  if (staleWhileRevalidate === -Infinity && staleIfError === -Infinity && immutable === -Infinity) {
 	    const freshnessLifetime = staleAt - baseTime;
+	    if (freshnessLifetime <= 0) {
+	      // Revalidation-only entry: no freshness lifetime to size the buffer on,
+	      // so retain it for a bounded window instead.
+	      return cachedAt + REVALIDATION_ONLY_RETENTION
+	    }
 	    const datePrecisionPadding = Math.min(Math.max(cachedAt - baseTime, 0), 1000);
 	    return staleAt + freshnessLifetime + datePrecisionPadding
 	  }
@@ -24772,7 +25245,16 @@ function requireCache$1 () {
 	const CacheHandler = requireCacheHandler();
 	const MemoryCacheStore = requireMemoryCacheStore();
 	const CacheRevalidationHandler = requireCacheRevalidationHandler();
-	const { assertCacheStore, assertCacheMethods, makeCacheKey, normalizeHeaders, parseCacheControlHeader, isInvalidOrWildcardVaryHeader } = requireCache$2();
+	const {
+	  assertCacheStore,
+	  assertCacheMethods,
+	  makeCacheKey,
+	  normalizeHeaders,
+	  parseCacheControlHeader,
+	  isInvalidOrWildcardVaryHeader,
+	  parseVaryHeader,
+	  isEtagUsable
+	} = requireCache$2();
 	const { AbortError } = requireErrors$2();
 	const { parseHttpDate } = requireDate();
 
@@ -24904,6 +25386,25 @@ function requireCache$1 () {
 	  return headers['cache-control'] !== undefined
 	}
 
+	/**
+	 * @param {import('../../types/cache-interceptor.d.ts').default.GetResult} result
+	 * @param {Record<string, string | string[] | null> | undefined} varyDirectives
+	 * @returns {boolean}
+	 */
+	function revalidationResponseAddsVary (result, varyDirectives) {
+	  if (!varyDirectives) {
+	    return false
+	  }
+
+	  for (const key in varyDirectives) {
+	    if (result.vary == null || !Object.hasOwn(result.vary, key)) {
+	      return true
+	    }
+	  }
+
+	  return false
+	}
+
 	function deleteCachedValue (store, cacheKey) {
 	  try {
 	    store.delete(cacheKey)?.catch?.(nop);
@@ -24938,6 +25439,47 @@ function requireCache$1 () {
 	  }
 
 	  return headers
+	}
+
+	function revalidationTargetMatchesCacheKey (cacheKey, context) {
+	  const history = context?.history;
+	  if (!Array.isArray(history) || history.length === 0) {
+	    return true
+	  }
+
+	  try {
+	    const cachedUrl = new URL(cacheKey.path, cacheKey.origin);
+	    const responseUrl = history[history.length - 1];
+	    return responseUrl.origin === cachedUrl.origin &&
+	      responseUrl.pathname === cachedUrl.pathname &&
+	      responseUrl.search === cachedUrl.search
+	  } catch {
+	    return false
+	  }
+	}
+
+	function revalidationEtagMatchesCachedValue (result, headers) {
+	  if (!Object.hasOwn(headers, 'etag')) {
+	    return true
+	  }
+
+	  const responseEtag = headers.etag;
+	  const cachedEtag = result.etag;
+	  if (
+	    typeof responseEtag !== 'string' ||
+	    typeof cachedEtag !== 'string' ||
+	    !isEtagUsable(responseEtag) ||
+	    !isEtagUsable(cachedEtag)
+	  ) {
+	    return false
+	  }
+
+	  if (!responseEtag.startsWith('W/')) {
+	    return responseEtag === cachedEtag
+	  }
+
+	  const cachedOpaqueTag = cachedEtag.startsWith('W/') ? cachedEtag.slice(2) : cachedEtag;
+	  return responseEtag.slice(2) === cachedOpaqueTag
 	}
 
 	/**
@@ -25082,21 +25624,35 @@ function requireCache$1 () {
 
 	  stream
 	    .on('error', function (err) {
+	      // Never rethrow: this runs from a stream event on a later tick, where a
+	      // throw would crash the process. Like core's Request.onResponseError,
+	      // the error is dropped if the handler has no onResponseError.
 	      if (!this.readableEnded) {
-	        if (typeof handler.onResponseError === 'function') {
-	          handler.onResponseError(controller, err);
-	        } else {
-	          throw err
-	        }
+	        handler.onResponseError?.(controller, err);
 	      }
 	    })
 	    .on('close', function () {
 	      if (!this.errored) {
-	        handler.onResponseEnd?.(controller, {});
+	        try {
+	          handler.onResponseEnd?.(controller, {});
+	        } catch (err) {
+	          // The stream is already closed, so the error can't be routed
+	          // through it; report it to the handler directly instead.
+	          handler.onResponseError?.(controller, err);
+	        }
 	      }
 	    });
 
-	  handler.onRequestStart?.(controller, context);
+	  // Downstream handler calls below run outside the dispatcher's own error
+	  // handling (on later ticks for the body, or inside a promise callback for
+	  // async stores), so a throw must be converged to a per-request error
+	  // instead of escaping as an uncaught exception.
+	  try {
+	    handler.onRequestStart?.(controller, context);
+	  } catch (err) {
+	    stream.destroy(err);
+	    return
+	  }
 
 	  if (stream.destroyed) {
 	    return
@@ -25112,13 +25668,24 @@ function requireCache$1 () {
 	    headers.warning = '110 - "response is stale"';
 	  }
 
-	  handler.onResponseStart?.(controller, result.statusCode, headers, result.statusMessage);
+	  controller.rawHeaders = util.toRawHeaders(headers);
+
+	  try {
+	    handler.onResponseStart?.(controller, result.statusCode, headers, result.statusMessage);
+	  } catch (err) {
+	    stream.destroy(err);
+	    return
+	  }
 
 	  if (opts.method === 'HEAD') {
 	    stream.destroy();
 	  } else {
 	    stream.on('data', function (chunk) {
-	      handler.onResponseData?.(controller, chunk);
+	      try {
+	        handler.onResponseData?.(controller, chunk);
+	      } catch (err) {
+	        stream.destroy(err);
+	      }
 	    });
 	  }
 	}
@@ -25216,6 +25783,14 @@ function requireCache$1 () {
 	    }
 
 	    const headers = makeRevalidationHeaders(opts, result);
+	    const refetch = () => {
+	      if (util.isStream(result.body)) {
+	        result.body.on('error', nop).destroy();
+	      }
+
+	      deleteCachedValue(globalOpts.store, cacheKey);
+	      return dispatch(opts, new CacheHandler(globalOpts, cacheKey, handler))
+	    };
 
 	    // We need to revalidate the response
 	    return dispatch(
@@ -25227,17 +25802,18 @@ function requireCache$1 () {
 	        (success, context, statusCode, headers) => {
 	          if (success) {
 	            if (statusCode === 304) {
-	              if (revalidationResponseDisallowsCachedReuse(globalOpts.type, headers)) {
-	                if (util.isStream(result.body)) {
-	                  result.body.on('error', nop).destroy();
-	                }
-
-	                deleteCachedValue(globalOpts.store, cacheKey);
-	                return dispatch(opts, new CacheHandler(globalOpts, cacheKey, handler))
+	              if (
+	                !revalidationTargetMatchesCacheKey(cacheKey, context) ||
+	                !revalidationEtagMatchesCachedValue(result, headers) ||
+	                revalidationResponseDisallowsCachedReuse(globalOpts.type, headers)
+	              ) {
+	                return refetch()
 	              }
 
 	              if (revalidationResponseUpdatesCacheControl(headers)) {
 	                deleteCachedValue(globalOpts.store, cacheKey);
+	              } else if (revalidationResponseAddsVary(result, headers.vary ? parseVaryHeader(headers.vary, opts.headers) : undefined)) {
+	                return refetch()
 	              }
 	            }
 
@@ -25371,6 +25947,28 @@ function requireCache$1 () {
 	            reqCacheControl,
 	            result
 	          ))
+	          .catch((err) => {
+	            // Any throw escaping handleResult on the async-store path (e.g. a
+	            // rejection from store.get() itself, or a throw in a code path not
+	            // converged by sendCachedValue) would otherwise surface as an
+	            // unhandled promise rejection and crash the process. Route it to
+	            // the handler instead, matching the synchronous store path where
+	            // the error propagates to the request() call site.
+	            if (typeof handler.onResponseError === 'function') {
+	              handler.onResponseError({
+	                rawHeaders: [],
+	                rawTrailers: [],
+	                pause () {},
+	                resume () {},
+	                get paused () { return false },
+	                get aborted () { return false },
+	                get reason () { return null },
+	                abort () {}
+	              }, err);
+	            } else {
+	              throw err
+	            }
+	          })
 	      } else {
 	        return handleResult(
 	          dispatch,
@@ -25824,7 +26422,13 @@ function requireDecompress () {
 	   * @returns {void}
 	   */
 	  onResponseStart (controller, statusCode, headers, statusMessage) {
-	    const contentEncoding = headers['content-encoding'];
+	    // Repeated field lines reach us as an array. RFC 9110 section 5.3 lets a
+	    // recipient join them with commas, which yields the single-line form the
+	    // decompression chain already handles.
+	    const rawContentEncoding = headers['content-encoding'];
+	    const contentEncoding = Array.isArray(rawContentEncoding)
+	      ? rawContentEncoding.join(',')
+	      : rawContentEncoding;
 
 	    // If content encoding is not supported or status code is in skip list
 	    if (this.#shouldSkipDecompression(contentEncoding, statusCode)) {
@@ -26606,7 +27210,9 @@ function requireSqliteCacheStore () {
 
 	let DatabaseSync;
 
-	const VERSION = 3;
+	// Bump when entries written by an older cache policy are unsafe to reuse.
+	// Version 4 invalidates entries that may have been poisoned through redirects.
+	const VERSION = 4;
 
 	// 2gb
 	const MAX_ENTRY_SIZE = 2 * 1000 * 1000 * 1000;
@@ -29770,8 +30376,8 @@ function requireSubresourceIntegrity () {
 	  /** @type {MetadataList} */
 	  const result = [];
 
-	  // 2. For each item returned by splitting metadata on spaces:
-	  for (const item of metadata.split(' ')) {
+	  // 2. For each item returned by splitting metadata on ASCII whitespace:
+	  for (const item of metadata.split(/[\t\n\f\r ]+/)) {
 	    // 1. Let expression-and-options be the result of splitting item on U+003F (?).
 	    const expressionAndOptions = item.split('?', 1);
 
@@ -137330,7 +137936,7 @@ function replaceVersionEscape(purl) {
     return purl;
 }
 
-var version = "1.16.0";
+var version = "1.17.0";
 var pkg = {
 	version: version};
 
